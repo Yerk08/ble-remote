@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NeoPixel BLE Светомузыка</title>
+  <title>NeoPixel BLE Светомузыка (CH592)</title>
   <style>
     body {
       font-family: system-ui, -apple-system, sans-serif;
@@ -74,44 +74,31 @@
       flex: 1;
       height: 18px;
       border-radius: 2px;
+      background-color: rgb(0, 0, 0);
     }
   </style>
 </head>
 <body>
-  <div id="app" class="card">
+  <div class="card">
     <h2>NeoPixel BLE Пульт (150 LED)</h2>
 
     <div class="row">
-      <button @click="connectBLE" :class="{ connected: isConnected }">
-        {{ isConnected ? 'Подключено (CH592)' : '1. Подключить гирлянду' }}
-      </button>
-
-      <button class="test" @click="startTest" :disabled="!isConnected || activeMode === 'test'">
-        Тест (бегущий красный)
-      </button>
-
-      <button @click="startAudio('mic')" :disabled="!isConnected || activeMode === 'audio'">
-        Микрофон
-      </button>
-
-      <button @click="startAudio('system')" :disabled="!isConnected || activeMode === 'audio'">
-        Звук вкладки / ПК
-      </button>
-
-      <button class="stop" @click="stopAll" :disabled="!isConnected">
-        Выключить
-      </button>
+      <button id="btnConnect">1. Подключить гирлянду</button>
+      <button id="btnTest" class="test" disabled>Тест (бегущий красный)</button>
+      <button id="btnMic" disabled>Микрофон</button>
+      <button id="btnSys" disabled>Звук вкладки / ПК</button>
+      <button id="btnStop" class="stop" disabled>Выключить</button>
     </div>
 
     <div class="row">
       <label>
-        Яркость: {{ Math.round(brightness * 100) }}%
-        <input type="range" min="0.05" max="1" step="0.05" v-model.number="brightness" />
+        <span>Яркость: <b id="brightnessLabel">50</b>%</span>
+        <input id="brightnessInput" type="range" min="0.05" max="1" step="0.05" value="0.5" />
       </label>
 
       <label>
         Режим светомузыки:
-        <select v-model="mode">
+        <select id="modeSelect">
           <option value="flow">Световой поток (Тональность)</option>
           <option value="spectrum">Спектр (Бас / Средние / Высокие)</option>
           <option value="vu">Уровень громкости (VU-метр)</option>
@@ -120,17 +107,336 @@
       </label>
     </div>
 
-    <div class="preview">
-      <div
-        v-for="(px, idx) in previewColors"
-        :key="idx"
-        class="led"
-        :style="{ backgroundColor: `rgb(${px[0]}, ${px[1]}, ${px[2]})` }"
-      ></div>
-    </div>
+    <div id="previewContainer" class="preview"></div>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script>
+    const LED_COUNT = 150;
+    const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9f';
+    const RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9f';
+    const CHUNK_LEDS = 6;
+
+    let isConnected = false;
+    let activeMode = null;
+    let brightness = 0.5;
+    let currentMode = 'flow';
+
+    const rawRgb = new Uint8Array(LED_COUNT * 3);
+    const renderRgb = new Uint8Array(LED_COUNT * 3);
+
+    let bleDevice = null;
+    let rxCharacteristic = null;
+    let isSending = false;
+
+    let audioCtx = null;
+    let analyser = null;
+    let mediaStream = null;
+    let animFrameId = null;
+    let lastFrameTime = 0;
+    let testPos = 0;
+
+    const btnConnect = document.getElementById('btnConnect');
+    const btnTest = document.getElementById('btnTest');
+    const btnMic = document.getElementById('btnMic');
+    const btnSys = document.getElementById('btnSys');
+    const btnStop = document.getElementById('btnStop');
+    const brightnessInput = document.getElementById('brightnessInput');
+    const brightnessLabel = document.getElementById('brightnessLabel');
+    const modeSelect = document.getElementById('modeSelect');
+    const previewContainer = document.getElementById('previewContainer');
+
+    const ledElements = [];
+    for (let i = 0; i < LED_COUNT; i++) {
+      const div = document.createElement('div');
+      div.className = 'led';
+      previewContainer.appendChild(div);
+      ledElements.push(div);
+    }
+
+    function updateButtons() {
+      btnConnect.textContent = isConnected ? 'Подключено (CH592)' : '1. Подключить гирлянду';
+      btnConnect.classList.toggle('connected', isConnected);
+
+      btnTest.disabled = !isConnected || activeMode === 'test';
+      btnMic.disabled = !isConnected || activeMode === 'audio';
+      btnSys.disabled = !isConnected || activeMode === 'audio';
+      btnStop.disabled = !isConnected;
+    }
+
+    function commitFrame() {
+      const b = brightness;
+      for (let i = 0; i < LED_COUNT; i++) {
+        const idx = i * 3;
+        const r = (rawRgb[idx] * b) | 0;
+        const g = (rawRgb[idx + 1] * b) | 0;
+        const bl = (rawRgb[idx + 2] * b) | 0;
+
+        renderRgb[idx] = r;
+        renderRgb[idx + 1] = g;
+        renderRgb[idx + 2] = bl;
+
+        ledElements[i].style.backgroundColor = `rgb(${r},${g},${bl})`;
+      }
+      sendFrameBLE();
+    }
+
+    async function sendFrameBLE() {
+      if (!rxCharacteristic || isSending) return;
+      isSending = true;
+
+      try {
+        for (let offsetLed = 0; offsetLed < LED_COUNT; offsetLed += CHUNK_LEDS) {
+          const count = Math.min(CHUNK_LEDS, LED_COUNT - offsetLed);
+          const isLast = offsetLed + count >= LED_COUNT;
+
+          const packet = new Uint8Array(2 + count * 3);
+          const cmdByte = isLast ? 0x01 : 0x02;
+          packet.set([cmdByte, offsetLed], 0);
+          packet.set(renderRgb.subarray(offsetLed * 3, (offsetLed + count) * 3), 2);
+
+          await rxCharacteristic.writeValueWithoutResponse(packet);
+        }
+      } catch (err) {
+      } finally {
+        isSending = false;
+      }
+    }
+    async function connectBLE() {
+      try {
+        const filterObj = { namePrefix: 'CH592' };
+        bleDevice = await navigator.bluetooth.requestDevice({
+          filters: Array.of(filterObj),
+          optionalServices: Array.of(SERVICE_UUID),
+        });
+
+        bleDevice.addEventListener('gattserverdisconnected', () => {
+          isConnected = false;
+          rxCharacteristic = null;
+          stopCurrentEffect();
+          updateButtons();
+        });
+
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        rxCharacteristic = await service.getCharacteristic(RX_CHAR_UUID);
+
+        isConnected = true;
+        updateButtons();
+      } catch (err) {
+        alert('Ошибка BLE: ' + err.message);
+      }
+    }
+
+    function stopCurrentEffect() {
+      activeMode = null;
+      if (animFrameId) {
+        cancelAnimationFrame(animFrameId);
+        animFrameId = null;
+      }
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      if (audioCtx) {
+        audioCtx.close();
+        audioCtx = null;
+      }
+      analyser = null;
+      updateButtons();
+    }
+
+    async function stopAll() {
+      stopCurrentEffect();
+      rawRgb.fill(0);
+      renderRgb.fill(0);
+      for (let i = 0; i < LED_COUNT; i++) {
+        ledElements.at(i).style.backgroundColor = 'rgb(0,0,0)';
+      }
+
+      if (rxCharacteristic) {
+        while (isSending) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        isSending = true;
+        try {
+          await rxCharacteristic.writeValueWithoutResponse(Uint8Array.of(0x00));
+        } finally {
+          isSending = false;
+        }
+      }
+    }
+
+    function startTest() {
+      stopCurrentEffect();
+      activeMode = 'test';
+      testPos = 0;
+      lastFrameTime = 0;
+      updateButtons();
+      testLoop();
+    }
+
+    function testLoop(timestamp = 0) {
+      if (activeMode !== 'test') return;
+      animFrameId = requestAnimationFrame(testLoop);
+
+      if (timestamp - lastFrameTime < 30) return;
+      lastFrameTime = timestamp;
+
+      rawRgb.fill(0);
+      const tail1 = (testPos - 1 + LED_COUNT) % LED_COUNT;
+      const tail2 = (testPos - 2 + LED_COUNT) % LED_COUNT;
+
+      rawRgb[testPos * 3] = 255;
+      rawRgb[tail1 * 3] = 80;
+      rawRgb[tail2 * 3] = 20;
+
+      testPos = (testPos + 1) % LED_COUNT;
+      commitFrame();
+    }
+
+    async function startAudio(sourceType) {
+      stopCurrentEffect();
+      try {
+        if (sourceType === 'mic') {
+          mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          mediaStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true,
+          });
+        }
+
+        audioCtx = new AudioContext();
+        const source = audioCtx.createMediaStreamSource(mediaStream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 1024;
+        analyser.smoothingTimeConstant = 0.75;
+        source.connect(analyser);
+
+        activeMode = 'audio';
+        lastFrameTime = 0;
+        updateButtons();
+        audioLoop();
+      } catch (err) {
+        alert('Ошибка захвата звука: ' + err.message);
+      }
+    }
+
+    function audioLoop(timestamp = 0) {
+      if (activeMode !== 'audio' || !analyser) return;
+      animFrameId = requestAnimationFrame(audioLoop);
+
+      if (timestamp - lastFrameTime < 28) return;
+      lastFrameTime = timestamp;
+
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
+      analyser.getByteFrequencyData(freqData);
+
+      if (currentMode === 'flow') {
+        renderPitchFlow(freqData);
+      } else {
+        renderClassicModes(freqData);
+      }
+
+      commitFrame();
+    }
+
+    function renderPitchFlow(freqData) {
+      let maxAmp = 0;
+      let peakBin = 0;
+      const minBin = 2;
+      const maxBin = 70;
+
+      for (let i = minBin; i <= maxBin; i++) {
+        const val = freqData.at(i);
+        if (val > maxAmp) {
+          maxAmp = val;
+          peakBin = i;
+        }
+      }
+
+      const NOISE_THRESHOLD = 45;
+      if (maxAmp > NOISE_THRESHOLD) {
+        rawRgb.copyWithin(3, 0, (LED_COUNT - 1) * 3);
+
+        const ratio = (peakBin - minBin) / (maxBin - minBin);
+        const hue = Math.round(ratio * 300);
+        const lightness = Math.min(50, Math.max(15, Math.round((maxAmp / 255) * 55)));
+        const rgbTriplet = hslToRgb(hue, 100, lightness);
+
+        rawRgb.set(rgbTriplet, 0);
+      }
+    }
+
+    function renderClassicModes(freqData) {
+      const bass = avg(freqData, 0, 16) / 255;
+      const mid = avg(freqData, 16, 80) / 255;
+      const high = avg(freqData, 80, 200) / 255;
+
+      for (let i = 0; i < LED_COUNT; i++) {
+        const idx = i * 3;
+        let r = 0, g = 0, bl = 0;
+
+        if (currentMode === 'vu') {
+          const level = Math.floor(bass * LED_COUNT);
+          if (i < level) {
+            const ratio = i / LED_COUNT;
+            r = (255 * ratio) | 0;
+            g = (255 * (1 - ratio)) | 0;
+          }
+        } else if (currentMode === 'spectrum') {
+          const pos = i / LED_COUNT;
+          if (pos < 0.33) r = (255 * bass) | 0;
+          else if (pos < 0.66) g = (255 * mid) | 0;
+          else bl = (255 * high) | 0;
+        } else if (currentMode === 'pulse') {
+          r = (255 * bass) | 0;
+          g = (80 * mid) | 0;
+          bl = (255 * high) | 0;
+        }
+
+        rawRgb[idx] = r;
+        rawRgb[idx + 1] = g;
+        rawRgb[idx + 2] = bl;
+      }
+    }
+
+    function avg(arr, start, end) {
+      let sum = 0;
+      for (let i = start; i < end; i++) sum += arr.at(i);
+      return sum / (end - start);
+    }
+
+    function hslToRgb(h, s, l) {
+      s /= 100;
+      l /= 100;
+      const k = (n) => (n + h / 30) % 12;
+      const a = s * Math.min(l, 1 - l);
+      const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+      return Uint8Array.of(
+        Math.round(255 * f(0)),
+        Math.round(255 * f(8)),
+        Math.round(255 * f(4))
+      );
+    }
+
+    btnConnect.addEventListener('click', connectBLE);
+    btnTest.addEventListener('click', startTest);
+    btnMic.addEventListener('click', () => startAudio('mic'));
+    btnSys.addEventListener('click', () => startAudio('system'));
+    btnStop.addEventListener('click', stopAll);
+
+    brightnessInput.addEventListener('input', (e) => {
+      brightness = parseFloat(e.target.value);
+      brightnessLabel.textContent = Math.round(brightness * 100);
+      if (activeMode) commitFrame();
+    });
+
+    modeSelect.addEventListener('change', (e) => {
+      currentMode = e.target.value;
+      rawRgb.fill(0);
+    });
+  </script>
 </body>
 </html>
 
