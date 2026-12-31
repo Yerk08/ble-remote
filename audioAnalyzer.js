@@ -1,16 +1,24 @@
+const rgb = (r, g, b) => {
+  const px = new Uint8Array(3);
+  px[0] = r;
+  px[1] = g;
+  px[2] = b;
+  return px;
+};
+
 function hslToRgb(h, s, l) {
   s /= 100;
   l /= 100;
   const k = (n) => (n + h / 30) % 12;
   const a = s * Math.min(l, 1 - l);
   const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
-  return [Math.round(255 * f(0)), Math.round(255 * f(8)), Math.round(255 * f(4))];
+  return rgb(Math.round(255 * f(0)), Math.round(255 * f(8)), Math.round(255 * f(4)));
 }
 
 export class AudioAnalyzer {
   constructor(engine) {
     this.engine = engine;
-    this.mode = 'flow'; // 'flow' | 'spectrum' | 'vu' | 'pulse'
+    this.mode = 'flow';
     this.audioCtx = null;
     this.analyser = null;
     this.mediaStream = null;
@@ -34,7 +42,7 @@ export class AudioAnalyzer {
     this.audioCtx = new AudioContext();
     const source = this.audioCtx.createMediaStreamSource(this.mediaStream);
     this.analyser = this.audioCtx.createAnalyser();
-    this.analyser.fftSize = 1024; // Увеличено для более точного определения тональности
+    this.analyser.fftSize = 1024;
     this.analyser.smoothingTimeConstant = 0.75;
     source.connect(this.analyser);
 
@@ -60,7 +68,6 @@ export class AudioAnalyzer {
     if (!this.analyser) return;
     this.animFrameId = requestAnimationFrame((ts) => this._loop(ts));
 
-    // Ограничиваем шаг обновления до ~33-40 раз в секунду
     if (timestamp - this.lastStepTime < 28) return;
     this.lastStepTime = timestamp;
 
@@ -74,36 +81,33 @@ export class AudioAnalyzer {
     }
   }
 
-  // НОВЫЙ РЕЖИМ: Световой поток по тональности (очередь со сдвигом на 1)
+  // Световой поток по тональности (сдвиг на 1 при наличии звука)
   _processPitchFlow(freqData) {
-    // Ищем самую громкую частоту в музыкальном диапазоне (~85 Гц — 3000 Гц)
     let maxAmp = 0;
     let peakBin = 0;
     const minBin = 2;
     const maxBin = 70;
 
     for (let i = minBin; i <= maxBin; i++) {
-      if (freqData[i] > maxAmp) {
-        maxAmp = freqData[i];
+      const val = freqData.at(i);
+      if (val > maxAmp) {
+        maxAmp = val;
         peakBin = i;
       }
     }
 
-    // Порог шума: сдвигаем поток на 1 только когда реально звучит музыка/голос
     const NOISE_THRESHOLD = 45;
     if (maxAmp > NOISE_THRESHOLD) {
-      // Переводим высоту тона в цветовой круг (красный -> желтый -> зеленый -> синий -> фиолетовый)
       const ratio = (peakBin - minBin) / (maxBin - minBin);
       const hue = Math.round(ratio * 300);
-      // Яркость конкретной ноты зависит от силы сигнала (от 15% до 50% светлоты HSL)
       const lightness = Math.min(50, Math.max(15, Math.round((maxAmp / 255) * 55)));
-      const [r, g, b] = hslToRgb(hue, 100, lightness);
+      const px = hslToRgb(hue, 100, lightness);
 
-      this.engine.pushFlowColor(r, g, b);
+      this.engine.pushFlowColor(px.at(0), px.at(1), px.at(2));
     }
   }
 
-  // ВАШИ СТАРЫЕ РЕЖИМЫ (с учетом увеличенного fftSize = 1024)
+  // Классические режимы
   _processClassicModes(freqData) {
     const ledCount = this.engine.ledCount;
     const bass = this._avg(freqData, 0, 16) / 255;
@@ -115,24 +119,23 @@ export class AudioAnalyzer {
         const level = Math.floor(bass * ledCount);
         if (i < level) {
           const ratio = i / ledCount;
-          return [Math.floor(255 * ratio), Math.floor(255 * (1 - ratio)), 0];
+          return rgb(Math.floor(255 * ratio), Math.floor(255 * (1 - ratio)), 0);
         }
-        return;
+        return rgb(0, 0, 0);
       }
 
       if (this.mode === 'spectrum') {
         const pos = i / ledCount;
-        if (pos < 0.33) return [Math.floor(255 * bass), 0, 0];
-        if (pos < 0.66) return [0, Math.floor(255 * mid), 0];
-        return [0, 0, Math.floor(255 * high)];
+        if (pos < 0.33) return rgb(Math.floor(255 * bass), 0, 0);
+        if (pos < 0.66) return rgb(0, Math.floor(255 * mid), 0);
+        return rgb(0, 0, Math.floor(255 * high));
       }
 
-      // pulse
-      return [
+      return rgb(
         Math.floor(255 * bass),
         Math.floor(80 * mid),
-        Math.floor(255 * high),
-      ];
+        Math.floor(255 * high)
+      );
     });
 
     this.engine.setFrame(frame);
@@ -140,9 +143,8 @@ export class AudioAnalyzer {
 
   _avg(arr, start, end) {
     let sum = 0;
-    for (let i = start; i < end; i++) sum += arr[i];
+    for (let i = start; i < end; i++) sum += arr.at(i);
     return sum / (end - start);
   }
 }
-
 

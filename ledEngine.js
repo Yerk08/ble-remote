@@ -1,9 +1,16 @@
+const rgb = (r, g, b) => {
+  const px = new Uint8Array(3);
+  px[0] = r;
+  px[1] = g;
+  px[2] = b;
+  return px;
+};
+
 export class LedEngine {
   constructor(ledCount = 150, previewRef = null) {
     this.ledCount = ledCount;
-    this.previewRef = previewRef; // Vue ref для отрисовки полоски на экране
-    // Чистые цвета (без учета яркости, чтобы изменение ползунка яркости не портило очередь)
-    this.rawLeds = Array.from({ length: ledCount }, () => [0, 0, 0]);
+    this.previewRef = previewRef;
+    this.rawLeds = Array.from({ length: ledCount }, () => rgb(0, 0, 0));
     this.brightness = 0.5;
     this.isDirty = false;
     this.testInterval = null;
@@ -15,15 +22,15 @@ export class LedEngine {
     this.isDirty = true;
   }
 
-  // Добавление новой тональности в поток (сдвиг очереди на 1 диод вправо)
+  // Добавление новой тональности в поток (сдвиг очереди на 1 диод)
   pushFlowColor(r, g, b) {
     this.rawLeds.pop();
-    this.rawLeds.unshift([r, g, b]);
+    this.rawLeds.unshift(rgb(r, g, b));
     this._syncPreview();
     this.isDirty = true;
   }
 
-  // Полная перезапись кадра (для Спектра, VU-метра и Пульсации)
+  // Полная перезапись кадра
   setFrame(colorsArray) {
     this.rawLeds = colorsArray;
     this._syncPreview();
@@ -32,9 +39,9 @@ export class LedEngine {
 
   clear() {
     this.stopTest();
-    this.rawLeds = Array.from({ length: this.ledCount }, () => [0, 0, 0]);
+    this.rawLeds = Array.from({ length: this.ledCount }, () => rgb(0, 0, 0));
     this._syncPreview();
-    this.isDirty = false; // Выключаем через специальную команду 0x00
+    this.isDirty = false;
   }
 
   // Режим теста: бегущий красный огонек с хвостом
@@ -42,17 +49,20 @@ export class LedEngine {
     this.stopTest();
     let testPos = 0;
 
-    this.testInterval = setInterval(() => {
+    const renderStep = () => {
       const nextFrame = Array.from({ length: this.ledCount }, (_, i) => {
-        if (i === testPos) return;
-        if (i === (testPos - 1 + this.ledCount) % this.ledCount) return;
-        if (i === (testPos - 2 + this.ledCount) % this.ledCount) return;
-        return;
+        if (i === testPos) return rgb(255, 0, 0);
+        if (i === (testPos - 1 + this.ledCount) % this.ledCount) return rgb(80, 0, 0);
+        if (i === (testPos - 2 + this.ledCount) % this.ledCount) return rgb(20, 0, 0);
+        return rgb(0, 0, 0);
       });
 
       this.setFrame(nextFrame);
       testPos = (testPos + 1) % this.ledCount;
-    }, 30);
+    };
+
+    renderStep();
+    this.testInterval = setInterval(renderStep, 30);
   }
 
   stopTest() {
@@ -62,30 +72,29 @@ export class LedEngine {
     }
   }
 
-  // Обновляет предпросмотр в интерфейсе с учетом текущей яркости
   _syncPreview() {
     if (!this.previewRef) return;
     const b = this.brightness;
-    this.previewRef.value = this.rawLeds.map(([r, g, bl]) => [
-      Math.floor(r * b),
-      Math.floor(g * b),
-      Math.floor(bl * b),
-    ]);
+    this.previewRef.value = this.rawLeds.map((px) =>
+      rgb(
+        Math.floor(px.at(0) * b),
+        Math.floor(px.at(1) * b),
+        Math.floor(px.at(2) * b)
+      )
+    );
   }
 
-  // Собирает плоский Uint8Array (450 байт) с учетом яркости для отправки в BLE
   getRenderBuffer() {
     const buffer = new Uint8Array(this.ledCount * 3);
     const b = this.brightness;
 
     for (let i = 0; i < this.ledCount; i++) {
-      const [r, g, bl] = this.rawLeds[i];
-      buffer[i * 3] = Math.floor(r * b);
-      buffer[i * 3 + 1] = Math.floor(g * b);
-      buffer[i * 3 + 2] = Math.floor(bl * b);
+      const px = this.rawLeds.at(i);
+      buffer[i * 3] = Math.floor(px.at(0) * b);
+      buffer[i * 3 + 1] = Math.floor(px.at(1) * b);
+      buffer[i * 3 + 2] = Math.floor(px.at(2) * b);
     }
     return buffer;
   }
 }
-
 
