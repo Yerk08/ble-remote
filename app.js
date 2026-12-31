@@ -9,12 +9,11 @@ createApp({
     const LED_COUNT = 150;
 
     const isConnected = ref(false);
-    const activeMode = ref(null); // null | 'audio' | 'test'
+    const activeMode = ref(null);
     const brightness = ref(0.5);
     const mode = ref('flow');
-    const previewColors = ref(Array.from({ length: LED_COUNT }, () => [0, 0, 0]));
+    const previewColors = ref(Array.from({ length: LED_COUNT }, () => new Uint8Array(3)));
 
-    // Инициализируем 3 независимых слоя
     const engine = new LedEngine(LED_COUNT, previewColors);
     const audio = new AudioAnalyzer(engine);
     const ble = new BleTransport(engine, () => {
@@ -24,7 +23,6 @@ createApp({
       engine.stopTest();
     });
 
-    // Реактивно передаем изменения яркости и режима в движок и анализатор
     watch(brightness, (val) => engine.setBrightness(val));
     watch(mode, (val) => { audio.mode = val; });
 
@@ -72,5 +70,4 @@ createApp({
     };
   },
 }).mount('#app');
-
 
