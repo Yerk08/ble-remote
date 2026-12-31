@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoPixel BLE Светомузыка</title>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #121212;
+      color: #f0f0f0;
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+    .card {
+      background: #1e1e1e;
+      padding: 24px;
+      border-radius: 16px;
+      width: 100%;
+      max-width: 600px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    }
+    h2 { margin-top: 0; }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+    button {
+      background: #2b7fff;
+      color: white;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 14px;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:disabled {
+      background: #3a3a3a;
+      color: #777;
+      cursor: not-allowed;
+    }
+    button.stop { background: #d9383a; }
+    button.connected { background: #28a745; }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 14px;
+      flex: 1;
+      min-width: 180px;
+    }
+    select, input[type="range"] {
+      padding: 8px;
+      border-radius: 8px;
+      background: #2a2a2a;
+      color: white;
+      border: 1px solid #444;
+    }
+    .preview {
+      display: flex;
+      gap: 2px;
+      background: #0a0a0a;
+      padding: 12px;
+      border-radius: 10px;
+      margin-top: 10px;
+    }
+    .led {
+      flex: 1;
+      height: 20px;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="card">
+    <h2>NeoPixel BLE Пульт</h2>
+
+    <div class="row">
+      <button @click="connectBLE" :class="{ connected: isConnected }">
+        {{ isConnected ? 'Подключено (CH592)' : '1. Подключить гирлянду' }}
+      </button>
+
+      <button @click="startAudio('mic')" :disabled="!isConnected || isAudioActive">
+        2. Микрофон
+      </button>
+
+      <button @click="startAudio('system')" :disabled="!isConnected || isAudioActive">
+        2. Звук вкладки / ПК
+      </button>
+
+      <button class="stop" @click="stopAll" :disabled="!isConnected">
+        Выключить
+      </button>
+    </div>
+
+    <div class="row">
+      <label>
+        Яркость: {{ Math.round(brightness * 100) }}%
+        <input type="range" min="0.05" max="1" step="0.05" v-model.number="brightness" />
+      </label>
+
+      <label>
+        Режим:
+        <select v-model="mode">
+          <option value="spectrum">Спектр (Бас / Средние / Высокие)</option>
+          <option value="vu">Уровень громкости (VU-метр)</option>
+          <option value="pulse">Пульсация баса</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="preview">
+      <div
+        v-for="(px, idx) in previewColors"
+        :key="idx"
+        class="led"
+        :style="{ backgroundColor: `rgb(${px[0]}, ${px[1]}, ${px[2]})` }"
+      ></div>
+    </div>
+  </div>
+
+  <script>
+    const { createApp, ref } = Vue;
+
+    createApp({
+      setup() {
+        const LED_COUNT = 60; // Должно совпадать с LED_COUNT в neopixel.h
+        const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9f';
+        const RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9f';
+
+        const isConnected = ref(false);
+        const isAudioActive = ref(false);
+        const brightness = ref(0.4);
+        const mode = ref('spectrum');
+        const previewColors = ref(Array.from({ length: LED_COUNT }, () => [0, 0, 0]));
+
+        let bleDevice = null;
+        let rxCharacteristic = null;
+        let audioCtx = null;
+        let analyser = null;
+        let mediaStream = null;
+        let animFrameId = null;
+        let lastSendTime = 0;
+
+        async function connectBLE() {
+          try {
+            bleDevice = await navigator.bluetooth.requestDevice({
+              filters: [{ namePrefix: 'CH592' }],
+              optionalServices: [SERVICE_UUID],
+            });
+            bleDevice.addEventListener('gattserverdisconnected', () => {
+              isConnected.value = false;
+              rxCharacteristic = null;
+              stopAudio();
+            });
+            const server = await bleDevice.gatt.connect();
+            const service = await server.getPrimaryService(SERVICE_UUID);
+            rxCharacteristic = await service.getCharacteristic(RX_CHAR_UUID);
+            isConnected.value = true;
+          } catch (err) {
+            alert('Ошибка BLE: ' + err.message);
+          }
+        }
+
+        async function startAudio(sourceType) {
+          try {
+            if (sourceType === 'mic') {
+              mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            } else {
+              mediaStream = await navigator.mediaDevices.getDisplayMedia({
+                video: true,
+                audio: true,
+              });
+            }
+
+            audioCtx = new AudioContext();
+            const source = audioCtx.createMediaStreamSource(mediaStream);
+            analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 256;
+            analyser.smoothingTimeConstant = 0.75;
+            source.connect(analyser);
+
+            isAudioActive.value = true;
+            renderLoop();
+          } catch (err) {
+            alert('Ошибка захвата звука: ' + err.message);
+          }
+        }
+
+        function stopAudio() {
+          isAudioActive.value = false;
+          if (animFrameId) cancelAnimationFrame(animFrameId);
+          if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
+          if (audioCtx) audioCtx.close();
+        }
+
+        async function stopAll() {
+          stopAudio();
+          previewColors.value = Array.from({ length: LED_COUNT }, () => [0, 0, 0]);
+          if (rxCharacteristic) {
+            await rxCharacteristic.writeValueWithoutResponse(new Uint8Array([0x00]));
+          }
+        }
+
+        function renderLoop(timestamp = 0) {
+          if (!isAudioActive.value) return;
+          animFrameId = requestAnimationFrame(renderLoop);
+
+          if (timestamp - lastSendTime < 22) return;
+          lastSendTime = timestamp;
+
+          const freqData = new Uint8Array(analyser.frequencyBinCount);
+          analyser.getByteFrequencyData(freqData);
+
+          const frame = new Uint8Array(LED_COUNT * 3);
+          const b = brightness.value;
+
+          const bass = avg(freqData, 0, 8) / 255;
+          const mid = avg(freqData, 8, 40) / 255;
+          const high = avg(freqData, 40, 100) / 255;
+
+          for (let i = 0; i < LED_COUNT; i++) {
+            let r = 0, g = 0, bl = 0;
+
+            if (mode.value === 'vu') {
+              const level = Math.floor(bass * LED_COUNT);
+              if (i < level) {
+                const ratio = i / LED_COUNT;
+                r = Math.floor(255 * ratio * b);
+                g = Math.floor(255 * (1 - ratio) * b);
+              }
+            } else if (mode.value === 'spectrum') {
+              const pos = i / LED_COUNT;
+              if (pos < 0.33) r = Math.floor(255 * bass * b);
+              else if (pos < 0.66) g = Math.floor(255 * mid * b);
+              else bl = Math.floor(255 * high * b);
+            } else if (mode.value === 'pulse') {
+              r = Math.floor(255 * bass * b);
+              g = Math.floor(80 * mid * b);
+              bl = Math.floor(255 * high * b);
+            }
+
+            frame[i * 3] = r;
+            frame[i * 3 + 1] = g;
+            frame[i * 3 + 2] = bl;
+            previewColors.value[i] = [r, g, bl];
+          }
+
+          sendFrame(frame);
+        }
+
+        function avg(arr, start, end) {
+          let sum = 0;
+          for (let i = start; i < end; i++) sum += arr[i];
+          return sum / (end - start);
+        }
+
+        async function sendFrame(rgbBuffer) {
+          if (!rxCharacteristic) return;
+
+          const CHUNK_LEDS = 75;
+          for (let offsetLed = 0; offsetLed < LED_COUNT; offsetLed += CHUNK_LEDS) {
+            const count = Math.min(CHUNK_LEDS, LED_COUNT - offsetLed);
+            const isLast = offsetLed + count >= LED_COUNT;
+
+            const packet = new Uint8Array(2 + count * 3);
+            packet[0] = isLast ? 0x01 : 0x02;
+            packet[1] = offsetLed;
+            packet.set(rgbBuffer.subarray(offsetLed * 3, (offsetLed + count) * 3), 2);
+
+            try {
+              await rxCharacteristic.writeValueWithoutResponse(packet);
+            } catch (e) {
+              break;
+            }
+          }
+        }
+
+        return {
+          isConnected,
+          isAudioActive,
+          brightness,
+          mode,
+          previewColors,
+          connectBLE,
+          startAudio,
+          stopAll,
+        };
+      },
+    }).mount('#app');
+  </script>
+</body>
+</html>
+
