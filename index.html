@@ -317,7 +317,8 @@
 		async function sendFrame(rgbBuffer) {
           if (!rxCharacteristic) return;
 
-          const CHUNK_LEDS = 75;
+          // 6 диодов * 3 байта + 2 байта заголовка = ровно 20 байт (никогда не режется стеком BLE!)
+          const CHUNK_LEDS = 6;
           for (let offsetLed = 0; offsetLed < LED_COUNT; offsetLed += CHUNK_LEDS) {
             const count = Math.min(CHUNK_LEDS, LED_COUNT - offsetLed);
             const isLast = offsetLed + count >= LED_COUNT;
