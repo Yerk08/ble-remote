@@ -20,7 +20,7 @@
       padding: 24px;
       border-radius: 16px;
       width: 100%;
-      max-width: 600px;
+      max-width: 680px;
       box-shadow: 0 8px 24px rgba(0,0,0,0.4);
     }
     h2 { margin-top: 0; }
@@ -46,6 +46,7 @@
       cursor: not-allowed;
     }
     button.stop { background: #d9383a; }
+    button.test { background: #e67e22; }
     button.connected { background: #28a745; }
     label {
       display: flex;
@@ -64,34 +65,38 @@
     }
     .preview {
       display: flex;
-      gap: 2px;
+      gap: 1px;
       background: #0a0a0a;
-      padding: 12px;
+      padding: 10px;
       border-radius: 10px;
       margin-top: 10px;
     }
     .led {
       flex: 1;
-      height: 20px;
-      border-radius: 3px;
+      height: 18px;
+      border-radius: 2px;
     }
   </style>
 </head>
 <body>
   <div id="app" class="card">
-    <h2>NeoPixel BLE Пульт</h2>
+    <h2>NeoPixel BLE Пульт (150 LED)</h2>
 
     <div class="row">
       <button @click="connectBLE" :class="{ connected: isConnected }">
         {{ isConnected ? 'Подключено (CH592)' : '1. Подключить гирлянду' }}
       </button>
 
-      <button @click="startAudio('mic')" :disabled="!isConnected || isAudioActive">
-        2. Микрофон
+      <button class="test" @click="startTest" :disabled="!isConnected || activeMode === 'test'">
+        Тест (бегущий красный)
       </button>
 
-      <button @click="startAudio('system')" :disabled="!isConnected || isAudioActive">
-        2. Звук вкладки / ПК
+      <button @click="startAudio('mic')" :disabled="!isConnected || activeMode === 'audio'">
+        Микрофон
+      </button>
+
+      <button @click="startAudio('system')" :disabled="!isConnected || activeMode === 'audio'">
+        Звук вкладки / ПК
       </button>
 
       <button class="stop" @click="stopAll" :disabled="!isConnected">
@@ -106,7 +111,7 @@
       </label>
 
       <label>
-        Режим:
+        Режим светомузыки:
         <select v-model="mode">
           <option value="spectrum">Спектр (Бас / Средние / Высокие)</option>
           <option value="vu">Уровень громкости (VU-метр)</option>
@@ -130,13 +135,13 @@
 
     createApp({
       setup() {
-        const LED_COUNT = 150; // Должно совпадать с LED_COUNT в neopixel.h
+        const LED_COUNT = 150;
         const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9f';
         const RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9f';
 
         const isConnected = ref(false);
-        const isAudioActive = ref(false);
-        const brightness = ref(0.4);
+        const activeMode = ref(null); // null | 'audio' | 'test'
+        const brightness = ref(0.5);
         const mode = ref('spectrum');
         const previewColors = ref(Array.from({ length: LED_COUNT }, () => [0, 0, 0]));
 
@@ -147,6 +152,7 @@
         let mediaStream = null;
         let animFrameId = null;
         let lastSendTime = 0;
+        let testPos = 0;
 
         async function connectBLE() {
           try {
@@ -157,7 +163,7 @@
             bleDevice.addEventListener('gattserverdisconnected', () => {
               isConnected.value = false;
               rxCharacteristic = null;
-              stopAudio();
+              stopCurrentEffect();
             });
             const server = await bleDevice.gatt.connect();
             const service = await server.getPrimaryService(SERVICE_UUID);
@@ -168,7 +174,69 @@
           }
         }
 
+        function stopCurrentEffect() {
+          activeMode.value = null;
+          if (animFrameId) cancelAnimationFrame(animFrameId);
+          if (mediaStream) {
+            mediaStream.getTracks().forEach((t) => t.stop());
+            mediaStream = null;
+          }
+          if (audioCtx) {
+            audioCtx.close();
+            audioCtx = null;
+          }
+        }
+
+        async function stopAll() {
+          stopCurrentEffect();
+          previewColors.value = Array.from({ length: LED_COUNT }, () => [0, 0, 0]);
+          if (rxCharacteristic) {
+            await rxCharacteristic.writeValueWithoutResponse(new Uint8Array([0x00]));
+          }
+        }
+
+        // Режим теста: бегущий красный огонек по всем 150 светодиодам
+        function startTest() {
+          stopCurrentEffect();
+          activeMode.value = 'test';
+          testPos = 0;
+          testLoop();
+        }
+
+        function testLoop(timestamp = 0) {
+          if (activeMode.value !== 'test') return;
+          animFrameId = requestAnimationFrame(testLoop);
+
+          // Скорость бега: 1 шаг каждые 30 мс (~33 FPS)
+          if (timestamp - lastSendTime < 30) return;
+          lastSendTime = timestamp;
+
+          const frame = new Uint8Array(LED_COUNT * 3);
+          const b = brightness.value;
+
+          for (let i = 0; i < LED_COUNT; i++) {
+            let r = 0;
+            if (i === testPos) {
+              r = Math.floor(255 * b);
+            } else if (i === (testPos - 1 + LED_COUNT) % LED_COUNT) {
+              r = Math.floor(80 * b); // Небольшой хвост
+            } else if (i === (testPos - 2 + LED_COUNT) % LED_COUNT) {
+              r = Math.floor(20 * b);
+            }
+
+            frame[i * 3] = r;
+            frame[i * 3 + 1] = 0;
+            frame[i * 3 + 2] = 0;
+            previewColors.value[i] = [r, 0, 0];
+          }
+
+          testPos = (testPos + 1) % LED_COUNT;
+          sendFrame(frame);
+        }
+
+        // Режим светомузыки
         async function startAudio(sourceType) {
+          stopCurrentEffect();
           try {
             if (sourceType === 'mic') {
               mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -186,33 +254,18 @@
             analyser.smoothingTimeConstant = 0.75;
             source.connect(analyser);
 
-            isAudioActive.value = true;
-            renderLoop();
+            activeMode.value = 'audio';
+            audioLoop();
           } catch (err) {
             alert('Ошибка захвата звука: ' + err.message);
           }
         }
 
-        function stopAudio() {
-          isAudioActive.value = false;
-          if (animFrameId) cancelAnimationFrame(animFrameId);
-          if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
-          if (audioCtx) audioCtx.close();
-        }
+        function audioLoop(timestamp = 0) {
+          if (activeMode.value !== 'audio') return;
+          animFrameId = requestAnimationFrame(audioLoop);
 
-        async function stopAll() {
-          stopAudio();
-          previewColors.value = Array.from({ length: LED_COUNT }, () => [0, 0, 0]);
-          if (rxCharacteristic) {
-            await rxCharacteristic.writeValueWithoutResponse(new Uint8Array([0x00]));
-          }
-        }
-
-        function renderLoop(timestamp = 0) {
-          if (!isAudioActive.value) return;
-          animFrameId = requestAnimationFrame(renderLoop);
-
-          if (timestamp - lastSendTime < 22) return;
+          if (timestamp - lastSendTime < 25) return;
           lastSendTime = timestamp;
 
           const freqData = new Uint8Array(analyser.frequencyBinCount);
@@ -261,7 +314,7 @@
           return sum / (end - start);
         }
 
-        async function sendFrame(rgbBuffer) {
+		async function sendFrame(rgbBuffer) {
           if (!rxCharacteristic) return;
 
           const CHUNK_LEDS = 75;
@@ -284,11 +337,12 @@
 
         return {
           isConnected,
-          isAudioActive,
+          activeMode,
           brightness,
           mode,
           previewColors,
           connectBLE,
+          startTest,
           startAudio,
           stopAll,
         };
