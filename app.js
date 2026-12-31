@@ -1,8 +1,9 @@
+const VUE_CDN = 'https://unpkg.com' + '/vue@3/dist/vue.esm-browser.prod.js';
+const { createApp, ref, watch } = await import(VUE_CDN);
+
 import { LedEngine } from './ledEngine.js';
 import { BleTransport } from './bleTransport.js';
 import { AudioAnalyzer } from './audioAnalyzer.js';
-
-const { createApp, ref, watch } = Vue;
 
 createApp({
   setup() {
