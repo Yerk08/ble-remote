@@ -289,6 +289,9 @@
     }
 
     function stopCurrent() {
+	  bgWorker.postMessage('stop');
+	  disableWakeLock();
+	  stopSilentAudio();
       activeMode = null;
       if (animFrameId) cancelAnimationFrame(animFrameId);
       if (mediaStream) {
@@ -350,6 +353,9 @@
       if (!isConnected) return;
       stopCurrent();
       activeMode = 'effect';
+	  enableWakeLock();
+	  startSilentAudio();
+	  bgWorker.postMessage('start');
       phase = 0;
       updateButtons();
       effectLoop();
@@ -474,6 +480,9 @@
         source.connect(analyser);
 
         activeMode = 'audio';
+		enableWakeLock();
+		startSilentAudio();
+		bgWorker.postMessage('start');
         updateButtons();
         audioLoop();
       } catch (err) {
@@ -651,6 +660,59 @@
         isSending = false;
       }
     }
+
+	    // 1. Запрет автовыключения экрана (Wake Lock)
+    let wakeLock = null;
+    async function enableWakeLock() {
+      try {
+        if ('wakeLock' in navigator && !wakeLock) {
+          wakeLock = await navigator.wakeLock.request('screen');
+          wakeLock.addEventListener('release', () => { wakeLock = null; });
+        }
+      } catch (e) {}
+    }
+
+    function disableWakeLock() {
+      if (wakeLock) {
+        wakeLock.release();
+        wakeLock = null;
+      }
+    }
+
+    // 2. Тихий звук, чтобы Android не замораживал вкладку при погасшем экране
+    let silentAudio = null;
+    function startSilentAudio() {
+      if (silentAudio) return;
+      // Генерируем 1 секунду тишины в WAV (Base64)
+      const wavData = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+      silentAudio = new Audio(wavData);
+      silentAudio.loop = true;
+      silentAudio.play().catch(() => {});
+    }
+
+    function stopSilentAudio() {
+      if (silentAudio) {
+        silentAudio.pause();
+        silentAudio = null;
+      }
+    }
+
+    // 3. Фоновый таймер через Web Worker (не тормозится при выключенном экране)
+    const workerCode = 'let t=null; onmessage=e=>{ if(e.data==="start"){ if(!t) t=setInterval(()=>postMessage(1), 30); } else { clearInterval(t); t=null; } };';
+    const bgWorker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' })));
+
+    bgWorker.onmessage = () => {
+      const now = performance.now();
+      if (activeMode === 'effect') effectLoop(now);
+      else if (activeMode === 'audio') audioLoop(now);
+    };
+
+    // Переподключаем Wake Lock, если свернули и снова открыли браузер
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && activeMode) {
+        enableWakeLock();
+      }
+    });
 
     el('btnConnect').addEventListener('click', connectBLE);
     el('btnStop').addEventListener('click', stopAll);
