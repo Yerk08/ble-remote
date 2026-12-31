@@ -175,7 +175,7 @@
 
       <label>
         <span>Скорость анимации / потока: <b id="speedVal">2</b></span>
-        <input id="speed" type="range" min="1" max="5" step="1" value="2" />
+        <input id="speed" type="range" min="0.1" max="3" step="0.1" value="0.5" />
       </label>
     </div>
 
@@ -364,7 +364,7 @@
 
       const frame = new Uint8Array(LED_COUNT * 3);
       const b = parseFloat(el('brightness').value);
-      const spd = parseInt(el('speed').value, 10);
+	  const spd = parseFloat(el('speed').value);
       const eff = el('effectMode').value;
       const picked = hexToRgb(el('pickedColor').value);
       phase += spd;
@@ -412,16 +412,14 @@
       } else if (eff === 'twinkle') {
         for (let i = 0; i < LED_COUNT; i++) {
           const item = twinkleState.at(i);
-          item.r = Math.floor(item.r * 0.88);
-          item.g = Math.floor(item.g * 0.88);
-          item.b = Math.floor(item.b * 0.88);
+          item.r = Math.floor(item.r * 0.94); // Медленнее затухают (было 0.88)
+          item.g = Math.floor(item.g * 0.94);
+          item.b = Math.floor(item.b * 0.94);
         }
-        for (let n = 0; n < spd; n++) {
-          if (Math.random() < 0.6) {
-            const idx = Math.floor(Math.random() * LED_COUNT);
-            const c = hsvToRgb(Math.random() * 360, 0.9, 1.0);
-            twinkleState.splice(idx, 1, { r: c.r, g: c.g, b: c.b });
-          }
+        if (Math.random() < spd * 0.35) {
+          const idx = Math.floor(Math.random() * LED_COUNT);
+          const c = hsvToRgb(Math.random() * 360, 0.9, 1.0);
+          twinkleState.splice(idx, 1, { r: c.r, g: c.g, b: c.b });
         }
         for (let i = 0; i < LED_COUNT; i++) {
           const item = twinkleState.at(i);
@@ -507,7 +505,7 @@
 
       const b = parseFloat(el('brightness').value);
       const gate = parseInt(el('noiseGate').value, 10);
-      const spd = parseInt(el('speed').value, 10);
+	  const spd = parseFloat(el('speed').value);
       const mMode = el('musicMode').value;
 
       const rawBass = avgBand(freqData, 1, 8);
@@ -604,12 +602,17 @@
           const cell = temp.at(i);
           setLed(frame, i, cell.r, cell.g, cell.b);
         }
-      } else if (mMode === 'stream') {
-        for (let i = LED_COUNT - 1; i >= spd; i--) {
-          stripBuffer.splice(i, 1, stripBuffer.at(i - spd));
-        }
-        for (let i = 0; i < spd; i++) {
-          stripBuffer.splice(i, 1, { r: tone.r, g: tone.g, b: tone.b });
+	  } else if (mMode === 'stream') {
+        phase += spd;
+        const step = Math.floor(phase);
+        if (step >= 1) {
+          phase -= step;
+          for (let i = LED_COUNT - 1; i >= step; i--) {
+            stripBuffer.splice(i, 1, stripBuffer.at(i - step));
+          }
+          for (let i = 0; i < step; i++) {
+            stripBuffer.splice(i, 1, { r: tone.r, g: tone.g, b: tone.b });
+          }
         }
         for (let i = 0; i < LED_COUNT; i++) {
           const cell = stripBuffer.at(i);
