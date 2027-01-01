@@ -187,7 +187,7 @@
     </div>
   </div>
 
-    <script>
+  <script>
     const LED_COUNT = 150;
     const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9f';
     const RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9f';
@@ -199,21 +199,23 @@
     let audioCtx = null;
     let analyser = null;
     let mediaStream = null;
-    let animFrameId = null;
-    let lastSendTime = 0;
     let isSending = false;
 
     let phase = 0;
-    const stripBuffer = Array.from({ length: LED_COUNT }, () => ({ r: 0, g: 0, b: 0 }));
+    // Переиспользуемые буферы (без пересоздания каждый кадр)
+    const frameBuffer = new Uint8Array(LED_COUNT * 3);
+    const packetBuffer = new Uint8Array(2 + 6 * 3); // Пакет под 6 LED (20 байт)
+    const stripBuffer = new Uint8Array(LED_COUNT * 3);
+    let freqData = null;
+
     let pulses = [];
     let lastPulseTime = 0;
     const fireHeat = new Uint8Array(LED_COUNT);
-    const twinkleState = Array.from({ length: LED_COUNT }, () => ({ r: 0, g: 0, b: 0 }));
+    const twinkleState = new Float32Array(LED_COUNT * 3);
 
     const el = (id) => document.getElementById(id);
     const ledNodes = [];
 
-    // Создаем 150 элементов превью
     const previewBox = el('preview');
     for (let i = 0; i < LED_COUNT; i++) {
       const div = document.createElement('div');
@@ -223,7 +225,6 @@
       ledNodes.push(div);
     }
 
-    // Обновление подписей ползунков
     el('brightness').addEventListener('input', (e) => {
       el('brightVal').textContent = Math.round(parseFloat(e.target.value) * 100);
     });
@@ -234,7 +235,6 @@
       el('speedVal').textContent = e.target.value;
     });
 
-    // Переключение вкладок
     el('tabMusic').addEventListener('click', () => {
       el('tabMusic').classList.add('active');
       el('tabEffects').classList.remove('active');
@@ -275,6 +275,7 @@
         bleDevice.addEventListener('gattserverdisconnected', () => {
           isConnected = false;
           rxCharacteristic = null;
+          isSending = false;
           stopCurrent();
           updateButtons();
         });
@@ -289,18 +290,19 @@
     }
 
     function stopCurrent() {
-	  bgWorker.postMessage('stop');
-	  disableWakeLock();
-	  stopSilentAudio();
+      bgWorker.postMessage('stop');
+      disableWakeLock();
+      stopSilentAudio();
       activeMode = null;
-      if (animFrameId) cancelAnimationFrame(animFrameId);
       if (mediaStream) {
         mediaStream.getTracks().forEach((t) => t.stop());
         mediaStream = null;
       }
       if (audioCtx) {
-        audioCtx.close();
+        audioCtx.close().catch(() => {});
         audioCtx = null;
+        analyser = null;
+        freqData = null;
       }
       updateButtons();
     }
@@ -308,15 +310,16 @@
     async function stopAll() {
       stopCurrent();
       pulses = [];
+      stripBuffer.fill(0);
+      frameBuffer.fill(0);
       for (let i = 0; i < LED_COUNT; i++) {
-        stripBuffer.splice(i, 1, { r: 0, g: 0, b: 0 });
-        ledNodes.at(i).style.backgroundColor = 'rgb(0,0,0)';
+        ledNodes[i].style.backgroundColor = 'rgb(0,0,0)';
       }
       if (rxCharacteristic) {
-        await rxCharacteristic.writeValueWithoutResponse(Uint8Array.of(0));
+        isSending = false;
+        await rxCharacteristic.writeValueWithoutResponse(Uint8Array.of(0)).catch(() => {});
       }
     }
-
     function hexToRgb(hex) {
       const num = parseInt(hex.slice(1), 16);
       return {
@@ -344,33 +347,39 @@
       };
     }
 
-    function setLed(frame, idx, r, g, b) {
-      frame.set(Uint8Array.of(r, g, b), idx * 3);
-      ledNodes.at(idx).style.backgroundColor = 'rgb(' + r + ',' + g + ',' + b + ')';
+    function setLed(idx, r, g, b) {
+      const offset = idx * 3;
+      if (frameBuffer[offset] === r && frameBuffer[offset + 1] === g && frameBuffer[offset + 2] === b) {
+        return; // Не трогаем DOM, если цвет диода не изменился
+      }
+      frameBuffer[offset] = r;
+      frameBuffer[offset + 1] = g;
+      frameBuffer[offset + 2] = b;
+      // Обновляем превью на экране только если вкладка видима (экономия батареи и CPU при выключенном экране)
+      if (document.visibilityState === 'visible') {
+        ledNodes[idx].style.backgroundColor = `rgb(${r},${g},${b})`;
+      }
     }
 
     function startEffect() {
       if (!isConnected) return;
       stopCurrent();
       activeMode = 'effect';
-	  enableWakeLock();
-	  startSilentAudio();
-	  bgWorker.postMessage('start');
       phase = 0;
+      fireHeat.fill(0);
+      twinkleState.fill(0);
+      enableWakeLock();
+      startSilentAudio();
+      bgWorker.postMessage('start');
       updateButtons();
       effectLoop();
     }
 
-    function effectLoop(timestamp = 0) {
+    function effectLoop() {
       if (activeMode !== 'effect') return;
-      animFrameId = requestAnimationFrame(effectLoop);
 
-      if (timestamp - lastSendTime < 28) return;
-      lastSendTime = timestamp;
-
-      const frame = new Uint8Array(LED_COUNT * 3);
       const b = parseFloat(el('brightness').value);
-	  const spd = parseFloat(el('speed').value);
+      const spd = parseFloat(el('speed').value);
       const eff = el('effectMode').value;
       const picked = hexToRgb(el('pickedColor').value);
       phase += spd;
@@ -379,29 +388,27 @@
         for (let i = 0; i < LED_COUNT; i++) {
           const hue = (i * (360 / LED_COUNT) + phase * 2) % 360;
           const c = hsvToRgb(hue, 1.0, b);
-          setLed(frame, i, c.r, c.g, c.b);
+          setLed(i, c.r, c.g, c.b);
         }
       } else if (eff === 'fire') {
         for (let i = 0; i < LED_COUNT; i++) {
           const cool = Math.floor(Math.random() * 14);
-          fireHeat.set(Uint8Array.of(Math.max(0, fireHeat.at(i) - cool)), i);
+          fireHeat[i] = Math.max(0, fireHeat[i] - cool);
         }
         for (let k = LED_COUNT - 1; k >= 2; k--) {
-          const avg = Math.floor((fireHeat.at(k - 1) + fireHeat.at(k - 2) + fireHeat.at(k - 2)) / 3);
-          fireHeat.set(Uint8Array.of(avg), k);
+          fireHeat[k] = Math.floor((fireHeat[k - 1] + fireHeat[k - 2] + fireHeat[k - 2]) / 3);
         }
         if (Math.random() < 0.7) {
           const y = Math.floor(Math.random() * 7);
-          const spark = Math.min(255, fireHeat.at(y) + 160 + Math.floor(Math.random() * 95));
-          fireHeat.set(Uint8Array.of(spark), y);
+          fireHeat[y] = Math.min(255, fireHeat[y] + 160 + Math.floor(Math.random() * 95));
         }
         for (let j = 0; j < LED_COUNT; j++) {
-          const t = fireHeat.at(j);
+          const t = fireHeat[j];
           let r = 0, g = 0, bl = 0;
           if (t > 170) { r = 255; g = 255; bl = Math.floor((t - 170) * 3); }
           else if (t > 85) { r = 255; g = Math.floor((t - 85) * 3); }
           else { r = Math.floor(t * 3); }
-          setLed(frame, j, Math.round(r * b), Math.round(g * b), Math.round(bl * b));
+          setLed(j, Math.round(r * b), Math.round(g * b), Math.round(bl * b));
         }
       } else if (eff === 'comet') {
         const head = Math.floor(phase * 0.7) % LED_COUNT;
@@ -410,48 +417,59 @@
           const dist = (head - i + LED_COUNT) % LED_COUNT;
           if (dist < tailLen) {
             const fade = Math.pow(1 - dist / tailLen, 2) * b;
-            setLed(frame, i, Math.round(picked.r * fade), Math.round(picked.g * fade), Math.round(picked.b * fade));
+            setLed(i, Math.round(picked.r * fade), Math.round(picked.g * fade), Math.round(picked.b * fade));
           } else {
-            setLed(frame, i, 0, 0, 0);
+            setLed(i, 0, 0, 0);
           }
         }
       } else if (eff === 'twinkle') {
-        for (let i = 0; i < LED_COUNT; i++) {
-          const item = twinkleState.at(i);
-          item.r = Math.floor(item.r * 0.94); // Медленнее затухают (было 0.88)
-          item.g = Math.floor(item.g * 0.94);
-          item.b = Math.floor(item.b * 0.94);
+        for (let i = 0; i < LED_COUNT * 3; i++) {
+          twinkleState[i] *= 0.94;
         }
         if (Math.random() < spd * 0.35) {
-          const idx = Math.floor(Math.random() * LED_COUNT);
+          const idx = Math.floor(Math.random() * LED_COUNT) * 3;
           const c = hsvToRgb(Math.random() * 360, 0.9, 1.0);
-          twinkleState.splice(idx, 1, { r: c.r, g: c.g, b: c.b });
+          twinkleState[idx] = c.r;
+          twinkleState[idx + 1] = c.g;
+          twinkleState[idx + 2] = c.b;
         }
         for (let i = 0; i < LED_COUNT; i++) {
-          const item = twinkleState.at(i);
-          setLed(frame, i, Math.round(item.r * b), Math.round(item.g * b), Math.round(item.b * b));
+          const idx = i * 3;
+          setLed(
+            i,
+            Math.round(twinkleState[idx] * b),
+            Math.round(twinkleState[idx + 1] * b),
+            Math.round(twinkleState[idx + 2] * b)
+          );
         }
       } else if (eff === 'breathe') {
         const wave = (Math.sin(phase * 0.04) + 1) / 2;
         const scale = (0.05 + 0.95 * wave * wave) * b;
+        const r = Math.round(picked.r * scale);
+        const g = Math.round(picked.g * scale);
+        const bl = Math.round(picked.b * scale);
         for (let i = 0; i < LED_COUNT; i++) {
-          setLed(frame, i, Math.round(picked.r * scale), Math.round(picked.g * scale), Math.round(picked.b * scale));
+          setLed(i, r, g, bl);
         }
       } else if (eff === 'solid') {
+        const r = Math.round(picked.r * b);
+        const g = Math.round(picked.g * b);
+        const bl = Math.round(picked.b * b);
         for (let i = 0; i < LED_COUNT; i++) {
-          setLed(frame, i, Math.round(picked.r * b), Math.round(picked.g * b), Math.round(picked.b * b));
+          setLed(i, r, g, bl);
         }
       } else if (eff === 'test') {
         const pos = Math.floor(phase * 0.6) % LED_COUNT;
+        const tail = (pos - 1 + LED_COUNT) % LED_COUNT;
         for (let i = 0; i < LED_COUNT; i++) {
           let r = 0;
           if (i === pos) r = Math.round(255 * b);
-          else if (i === (pos - 1 + LED_COUNT) % LED_COUNT) r = Math.round(80 * b);
-          setLed(frame, i, r, 0, 0);
+          else if (i === tail) r = Math.round(80 * b);
+          setLed(i, r, 0, 0);
         }
       }
 
-      sendFrame(frame);
+      sendFrame();
     }
 
     async function startAudio(sourceType) {
@@ -470,6 +488,7 @@
             video: true,
             audio: true,
           });
+          mediaStream.getVideoTracks().forEach((t) => t.stop());
         }
 
         audioCtx = new AudioContext({ latencyHint: 'interactive' });
@@ -479,12 +498,16 @@
         analyser.smoothingTimeConstant = 0.45;
         source.connect(analyser);
 
+        freqData = new Uint8Array(analyser.frequencyBinCount);
+        stripBuffer.fill(0);
+        pulses = [];
+        phase = 0;
+
         activeMode = 'audio';
-		enableWakeLock();
-		startSilentAudio();
-		bgWorker.postMessage('start');
+        enableWakeLock();
+        startSilentAudio();
+        bgWorker.postMessage('start');
         updateButtons();
-        audioLoop();
       } catch (err) {
         alert('Ошибка захвата звука: ' + err.message);
       }
@@ -492,7 +515,7 @@
 
     function avgBand(arr, start, end) {
       let sum = 0;
-      for (let i = start; i < end; i++) sum += arr.at(i);
+      for (let i = start; i < end; i++) sum += arr[i];
       return sum / Math.max(1, end - start);
     }
 
@@ -501,20 +524,15 @@
       return Math.min(1, (val - gate) / Math.max(1, 235 - gate));
     }
 
-    function audioLoop(timestamp = 0) {
-      if (activeMode !== 'audio') return;
-      animFrameId = requestAnimationFrame(audioLoop);
+    function audioLoop(timestamp) {
+      if (activeMode !== 'audio' || !analyser || !freqData) return;
 
-      if (timestamp - lastSendTime < 25) return;
-      lastSendTime = timestamp;
-
-      const binCount = analyser.frequencyBinCount;
-      const freqData = new Uint8Array(binCount);
       analyser.getByteFrequencyData(freqData);
+      const binCount = freqData.length;
 
       const b = parseFloat(el('brightness').value);
       const gate = parseInt(el('noiseGate').value, 10);
-	  const spd = parseFloat(el('speed').value);
+      const spd = parseFloat(el('speed').value);
       const mMode = el('musicMode').value;
 
       const rawBass = avgBand(freqData, 1, 8);
@@ -525,15 +543,15 @@
       const mid = applyGate(rawMid, gate * 0.8);
       const high = applyGate(rawHigh, gate * 0.6);
 
-      el('bandsInfo').textContent =
-        'Бас: ' + Math.round(bass * 100) + '% | ' +
-        'Средние: ' + Math.round(mid * 100) + '% | ' +
-        'Высокие: ' + Math.round(high * 100) + '%';
+      if (document.visibilityState === 'visible') {
+        el('bandsInfo').textContent =
+          `Бас: ${Math.round(bass * 100)}% | Средние: ${Math.round(mid * 100)}% | Высокие: ${Math.round(high * 100)}%`;
+      }
 
       const binHz = audioCtx.sampleRate / analyser.fftSize;
       let maxVal = 0, weightedSum = 0, weightTotal = 0;
       for (let i = 1; i < Math.min(binCount, 150); i++) {
-        const val = freqData.at(i);
+        const val = freqData[i];
         if (val > maxVal) maxVal = val;
         if (val > gate) {
           const w = val * val;
@@ -547,99 +565,105 @@
       if (maxVal > gate && weightTotal > 0) {
         hasSound = true;
         const freq = weightedSum / weightTotal;
-        el('toneInfo').textContent = 'Тон: ~' + Math.round(freq) + ' Гц';
+        if (document.visibilityState === 'visible') {
+          el('toneInfo').textContent = `Тон: ~${Math.round(freq)} Гц`;
+        }
         const normPitch = Math.min(1, Math.max(0, (Math.log2(freq) - Math.log2(50)) / (Math.log2(2500) - Math.log2(50))));
         const intensity = applyGate(maxVal, gate);
         tone = hsvToRgb(normPitch * 330, 1.0, intensity * b);
-      } else {
+      } else if (document.visibilityState === 'visible') {
         el('toneInfo').textContent = 'Тон: ~0 Гц';
       }
 
-      const frame = new Uint8Array(LED_COUNT * 3);
-
       if (mMode === 'spectrum') {
+        const r = Math.round(255 * bass * b);
+        const g = Math.round(255 * mid * b);
+        const bl = Math.round(255 * high * b);
         for (let i = 0; i < LED_COUNT; i++) {
           const pos = i / LED_COUNT;
-          let r = 0, g = 0, bl = 0;
-          if (pos < 0.33) r = Math.round(255 * bass * b);
-          else if (pos < 0.66) g = Math.round(255 * mid * b);
-          else bl = Math.round(255 * high * b);
-          setLed(frame, i, r, g, bl);
+          if (pos < 0.33) setLed(i, r, 0, 0);
+          else if (pos < 0.66) setLed(i, 0, g, 0);
+          else setLed(i, 0, 0, bl);
         }
       } else if (mMode === 'spectrum_center') {
         const half = LED_COUNT / 2;
+        const r = Math.round(255 * bass * b);
+        const g = Math.round(255 * mid * b);
+        const bl = Math.round(255 * high * b);
         for (let i = 0; i < LED_COUNT; i++) {
           const dist = Math.abs(i - half) / half;
-          let r = 0, g = 0, bl = 0;
-          if (dist < 0.33) r = Math.round(255 * bass * b);
-          else if (dist < 0.66) g = Math.round(255 * mid * b);
-          else bl = Math.round(255 * high * b);
-          setLed(frame, i, r, g, bl);
+          if (dist < 0.33) setLed(i, r, 0, 0);
+          else if (dist < 0.66) setLed(i, 0, g, 0);
+          else setLed(i, 0, 0, bl);
         }
       } else if (mMode === 'vu') {
         const level = Math.round(bass * LED_COUNT);
         for (let i = 0; i < LED_COUNT; i++) {
           if (i < level) {
             const ratio = i / LED_COUNT;
-            setLed(frame, i, Math.round(255 * ratio * b), Math.round(255 * (1 - ratio) * b), 0);
+            setLed(i, Math.round(255 * ratio * b), Math.round(255 * (1 - ratio) * b), 0);
           } else {
-            setLed(frame, i, 0, 0, 0);
+            setLed(i, 0, 0, 0);
           }
         }
       } else if (mMode === 'packets') {
         if (hasSound && (timestamp - lastPulseTime > 70)) {
-          pulses.push({ pos: 0, color: tone, len: 6 });
+          pulses.push({ pos: 0, r: tone.r, g: tone.g, b: tone.b, len: 6 });
           lastPulseTime = timestamp;
         }
-        const temp = Array.from({ length: LED_COUNT }, () => ({ r: 0, g: 0, b: 0 }));
+        stripBuffer.fill(0);
         for (let pIdx = pulses.length - 1; pIdx >= 0; pIdx--) {
-          const p = pulses.at(pIdx);
+          const p = pulses[pIdx];
           for (let t = 0; t < p.len; t++) {
             const ledIdx = Math.floor(p.pos) - t;
             if (ledIdx >= 0 && ledIdx < LED_COUNT) {
               const fade = 1 - t / p.len;
-              const cell = temp.at(ledIdx);
-              cell.r = Math.min(255, cell.r + Math.round(p.color.r * fade));
-              cell.g = Math.min(255, cell.g + Math.round(p.color.g * fade));
-              cell.b = Math.min(255, cell.b + Math.round(p.color.b * fade));
+              const off = ledIdx * 3;
+              stripBuffer[off] = Math.min(255, stripBuffer[off] + Math.round(p.r * fade));
+              stripBuffer[off + 1] = Math.min(255, stripBuffer[off + 1] + Math.round(p.g * fade));
+              stripBuffer[off + 2] = Math.min(255, stripBuffer[off + 2] + Math.round(p.b * fade));
             }
           }
           p.pos += spd * 0.8;
           if (p.pos - p.len >= LED_COUNT) pulses.splice(pIdx, 1);
         }
         for (let i = 0; i < LED_COUNT; i++) {
-          const cell = temp.at(i);
-          setLed(frame, i, cell.r, cell.g, cell.b);
+          const off = i * 3;
+          setLed(i, stripBuffer[off], stripBuffer[off + 1], stripBuffer[off + 2]);
         }
-	  } else if (mMode === 'stream') {
+      } else if (mMode === 'stream') {
         phase += spd;
         const step = Math.floor(phase);
         if (step >= 1) {
           phase -= step;
-          for (let i = LED_COUNT - 1; i >= step; i--) {
-            stripBuffer.splice(i, 1, stripBuffer.at(i - step));
+          if (step < LED_COUNT) {
+            stripBuffer.copyWithin(step * 3, 0, (LED_COUNT - step) * 3);
           }
-          for (let i = 0; i < step; i++) {
-            stripBuffer.splice(i, 1, { r: tone.r, g: tone.g, b: tone.b });
+          const fillCount = Math.min(step, LED_COUNT);
+          for (let i = 0; i < fillCount; i++) {
+            const off = i * 3;
+            stripBuffer[off] = tone.r;
+            stripBuffer[off + 1] = tone.g;
+            stripBuffer[off + 2] = tone.b;
           }
         }
         for (let i = 0; i < LED_COUNT; i++) {
-          const cell = stripBuffer.at(i);
-          setLed(frame, i, cell.r, cell.g, cell.b);
+          const off = i * 3;
+          setLed(i, stripBuffer[off], stripBuffer[off + 1], stripBuffer[off + 2]);
         }
       } else if (mMode === 'pulse') {
         const r = Math.round(255 * bass * b);
         const g = Math.round(140 * mid * b);
         const bl = Math.round(255 * high * b);
         for (let i = 0; i < LED_COUNT; i++) {
-          setLed(frame, i, r, g, bl);
+          setLed(i, r, g, bl);
         }
       }
 
-      sendFrame(frame);
+      sendFrame();
     }
 
-    async function sendFrame(rgbBuffer) {
+    async function sendFrame() {
       if (!rxCharacteristic || isSending) return;
       isSending = true;
 
@@ -649,9 +673,10 @@
           const count = Math.min(CHUNK_LEDS, LED_COUNT - offsetLed);
           const isLast = offsetLed + count >= LED_COUNT;
 
-          const packet = new Uint8Array(2 + count * 3);
-          packet.set(Uint8Array.of(isLast ? 1 : 2, offsetLed), 0);
-          packet.set(rgbBuffer.subarray(offsetLed * 3, (offsetLed + count) * 3), 2);
+          const packet = count === CHUNK_LEDS ? packetBuffer : new Uint8Array(2 + count * 3);
+          packet[0] = isLast ? 1 : 2;
+          packet[1] = offsetLed;
+          packet.set(frameBuffer.subarray(offsetLed * 3, (offsetLed + count) * 3), 2);
 
           await rxCharacteristic.writeValueWithoutResponse(packet);
         }
@@ -661,7 +686,7 @@
       }
     }
 
-	    // 1. Запрет автовыключения экрана (Wake Lock)
+    // 1. Запрет автовыключения экрана (Wake Lock)
     let wakeLock = null;
     async function enableWakeLock() {
       try {
@@ -674,7 +699,7 @@
 
     function disableWakeLock() {
       if (wakeLock) {
-        wakeLock.release();
+        wakeLock.release().catch(() => {});
         wakeLock = null;
       }
     }
@@ -683,7 +708,6 @@
     let silentAudio = null;
     function startSilentAudio() {
       if (silentAudio) return;
-      // Генерируем 1 секунду тишины в WAV (Base64)
       const wavData = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
       silentAudio = new Audio(wavData);
       silentAudio.loop = true;
@@ -697,17 +721,15 @@
       }
     }
 
-    // 3. Фоновый таймер через Web Worker (не тормозится при выключенном экране)
-    const workerCode = 'let t=null; onmessage=e=>{ if(e.data==="start"){ if(!t) t=setInterval(()=>postMessage(1), 30); } else { clearInterval(t); t=null; } };';
+    // 3. Единый фоновый таймер через Web Worker (без наложения requestAnimationFrame)
+    const workerCode = 'let t=null; onmessage=e=>{ if(e.data==="start"){ if(!t) t=setInterval(()=>postMessage(1), 33); } else { clearInterval(t); t=null; } };';
     const bgWorker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' })));
 
     bgWorker.onmessage = () => {
-      const now = performance.now();
-      if (activeMode === 'effect') effectLoop(now);
-      else if (activeMode === 'audio') audioLoop(now);
+      if (activeMode === 'effect') effectLoop();
+      else if (activeMode === 'audio') audioLoop(performance.now());
     };
 
-    // Переподключаем Wake Lock, если свернули и снова открыли браузер
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible' && activeMode) {
         enableWakeLock();
