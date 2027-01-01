@@ -200,6 +200,7 @@
     let analyser = null;
     let mediaStream = null;
     let isSending = false;
+	let frameDirty = false;
 
     let phase = 0;
     // Переиспользуемые буферы (без пересоздания каждый кадр)
@@ -355,6 +356,8 @@
       frameBuffer[offset] = r;
       frameBuffer[offset + 1] = g;
       frameBuffer[offset + 2] = b;
+
+      frameDirty = true;
       // Обновляем превью на экране только если вкладка видима (экономия батареи и CPU при выключенном экране)
       if (document.visibilityState === 'visible') {
         ledNodes[idx].style.backgroundColor = `rgb(${r},${g},${b})`;
@@ -663,9 +666,12 @@
       sendFrame();
     }
 
+	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
     async function sendFrame() {
-      if (!rxCharacteristic || isSending) return;
+      if (!rxCharacteristic || isSending || !frameDirty) return;
       isSending = true;
+      frameDirty = false;
 
       const CHUNK_LEDS = 6;
       try {
@@ -673,12 +679,13 @@
           const count = Math.min(CHUNK_LEDS, LED_COUNT - offsetLed);
           const isLast = offsetLed + count >= LED_COUNT;
 
-          const packet = count === CHUNK_LEDS ? packetBuffer : new Uint8Array(2 + count * 3);
+          const packet = new Uint8Array(2 + count * 3);
           packet[0] = isLast ? 1 : 2;
           packet[1] = offsetLed;
           packet.set(frameBuffer.subarray(offsetLed * 3, (offsetLed + count) * 3), 2);
 
           await rxCharacteristic.writeValueWithoutResponse(packet);
+          await sleep(2); // Даем CH592 время разгрузить UART/BLE буфер
         }
       } catch (e) {
       } finally {
@@ -722,7 +729,7 @@
     }
 
     // 3. Единый фоновый таймер через Web Worker (без наложения requestAnimationFrame)
-    const workerCode = 'let t=null; onmessage=e=>{ if(e.data==="start"){ if(!t) t=setInterval(()=>postMessage(1), 33); } else { clearInterval(t); t=null; } };';
+    const workerCode = 'let t=null; onmessage=e=>{ if(e.data==="start"){ if(!t) t=setInterval(()=>postMessage(1), 50); } else { clearInterval(t); t=null; } };';	
     const bgWorker = new Worker(URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' })));
 
     bgWorker.onmessage = () => {
